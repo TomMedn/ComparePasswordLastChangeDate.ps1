@@ -1,0 +1,263 @@
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Import-Module ActiveDirectory
+
+# ---------- Fonctions utilitaires ----------
+function Get-DelimiterFromFile {
+    param([string]$Path)
+    $firstLine = Get-Content -Path $Path -Encoding UTF8 -TotalCount 1
+    if ($firstLine -match "`t") { return "`t" }
+    elseif ($firstLine -match ";") { return ";" }
+    elseif ($firstLine -match ",") { return "," }
+    else { return "," }
+}
+
+function Escape-LdapFilter {
+    param([string]$s)
+    if ($null -eq $s) { return $null }
+    return ($s -replace "\\", "\5c" -replace "\(", "\28" -replace "\)", "\29" -replace "\*", "\2a" -replace "\0", "\00")
+}
+
+# ---------- Fenêtre principale ----------
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "Analyse des mots de passe AD depuis une liste"
+$form.Size = New-Object System.Drawing.Size(760,600)
+$form.StartPosition = "CenterScreen"
+
+# Sélecteur de fichier CSV
+$btnSelectFile = New-Object System.Windows.Forms.Button
+$btnSelectFile.Text = "Sélectionner le fichier CSV"
+$btnSelectFile.Location = New-Object System.Drawing.Point(20,20)
+$btnSelectFile.Size = New-Object System.Drawing.Size(200,30)
+$form.Controls.Add($btnSelectFile)
+
+$lblFilePath = New-Object System.Windows.Forms.Label
+$lblFilePath.Location = New-Object System.Drawing.Point(240,25)
+$lblFilePath.Size = New-Object System.Drawing.Size(480,30)
+$form.Controls.Add($lblFilePath)
+
+# Choix de la colonne
+$lblColumn = New-Object System.Windows.Forms.Label
+$lblColumn.Text = "Colonne identifiant :"
+$lblColumn.Location = New-Object System.Drawing.Point(20,60)
+$lblColumn.Size = New-Object System.Drawing.Size(150,24)
+$form.Controls.Add($lblColumn)
+
+$cmbColumn = New-Object System.Windows.Forms.ComboBox
+$cmbColumn.DropDownStyle = "DropDownList"
+$cmbColumn.Location = New-Object System.Drawing.Point(170,58)
+$cmbColumn.Size = New-Object System.Drawing.Size(250,28)
+$form.Controls.Add($cmbColumn)
+
+# Type d'identifiant
+$grpType = New-Object System.Windows.Forms.GroupBox
+$grpType.Text = "Type d'identifiant dans la colonne"
+$grpType.Location = New-Object System.Drawing.Point(440,48)
+$grpType.Size = New-Object System.Drawing.Size(280,60)
+$form.Controls.Add($grpType)
+
+$rbUPN = New-Object System.Windows.Forms.RadioButton
+$rbUPN.Text = "Email / UPN"
+$rbUPN.Location = New-Object System.Drawing.Point(10,25)
+$rbUPN.Checked = $true
+$grpType.Controls.Add($rbUPN)
+
+$rbSAM = New-Object System.Windows.Forms.RadioButton
+$rbSAM.Text = "sAMAccountName"
+$rbSAM.Location = New-Object System.Drawing.Point(140,25)
+$grpType.Controls.Add($rbSAM)
+
+# Inclure comptes désactivés ?
+$chkDisabled = New-Object System.Windows.Forms.CheckBox
+$chkDisabled.Text = "Inclure comptes désactivés"
+$chkDisabled.Location = New-Object System.Drawing.Point(20,95)
+$chkDisabled.Size = New-Object System.Drawing.Size(220,24)
+$chkDisabled.Checked = $false
+$form.Controls.Add($chkDisabled)
+
+# Sélecteur de date
+$lblDate = New-Object System.Windows.Forms.Label
+$lblDate.Text = "Vérifier les changements de mot de passe depuis :"
+$lblDate.Location = New-Object System.Drawing.Point(20,125)
+$lblDate.Size = New-Object System.Drawing.Size(330,24)
+$form.Controls.Add($lblDate)
+
+$datePicker = New-Object System.Windows.Forms.DateTimePicker
+$datePicker.Location = New-Object System.Drawing.Point(350,122)
+$datePicker.Size = New-Object System.Drawing.Size(200,28)
+$form.Controls.Add($datePicker)
+
+# Bouton d’analyse
+$btnAnalyze = New-Object System.Windows.Forms.Button
+$btnAnalyze.Text = "Analyser"
+$btnAnalyze.Location = New-Object System.Drawing.Point(570,120)
+$btnAnalyze.Size = New-Object System.Drawing.Size(150,30)
+$form.Controls.Add($btnAnalyze)
+
+# Résultats
+$listResults = New-Object System.Windows.Forms.ListBox
+$listResults.Location = New-Object System.Drawing.Point(20,170)
+$listResults.Size = New-Object System.Drawing.Size(700,320)
+$form.Controls.Add($listResults)
+
+# Résumé
+$lblSummary = New-Object System.Windows.Forms.Label
+$lblSummary.Location = New-Object System.Drawing.Point(20,500)
+$lblSummary.Size = New-Object System.Drawing.Size(700,30)
+$form.Controls.Add($lblSummary)
+
+# Bouton export
+$btnExport = New-Object System.Windows.Forms.Button
+$btnExport.Text = "Exporter les résultats"
+$btnExport.Location = New-Object System.Drawing.Point(20,535)
+$btnExport.Size = New-Object System.Drawing.Size(200,30)
+$form.Controls.Add($btnExport)
+
+# Variables globales
+$global:filePath = ""
+$global:results = @()
+$global:delimiter = ","
+
+# --------- Gestion événements ---------
+
+# Sélection du fichier
+$btnSelectFile.Add_Click({
+    $dialog = New-Object System.Windows.Forms.OpenFileDialog
+    $dialog.Filter = "CSV Files (*.csv)|*.csv"
+    if ($dialog.ShowDialog() -eq "OK") {
+        $global:filePath = $dialog.FileName
+        $lblFilePath.Text = $filePath
+
+        try {
+            $global:delimiter = Get-DelimiterFromFile -Path $filePath
+            # Charger juste l'en-tête pour remplir le ComboBox
+            $csvPreview = Import-Csv -Path $filePath -Delimiter $global:delimiter -Encoding UTF8
+            $cmbColumn.Items.Clear()
+            if ($csvPreview.Count -gt 0) {
+                $csvColumns = $csvPreview[0].psobject.Properties.Name
+            } else {
+                # Fallback en lisant manuellement la première ligne
+                $firstLine = Get-Content -Path $filePath -TotalCount 1 -Encoding UTF8
+                $csvColumns = $firstLine.Split($global:delimiter)
+            }
+            foreach ($c in $csvColumns) {
+                [void]$cmbColumn.Items.Add($c)
+            }
+            if ($cmbColumn.Items.Count -gt 0) { $cmbColumn.SelectedIndex = 0 }
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("Erreur de lecture du CSV : $_")
+        }
+    }
+})
+
+# Analyse
+$btnAnalyze.Add_Click({
+    $listResults.Items.Clear()
+    $global:results = @()
+    $referenceDate = $datePicker.Value
+
+    if ([string]::IsNullOrWhiteSpace($filePath)) {
+        [System.Windows.Forms.MessageBox]::Show("Veuillez sélectionner un fichier CSV.")
+        return
+    }
+    if (-not $cmbColumn.SelectedItem) {
+        [System.Windows.Forms.MessageBox]::Show("Veuillez choisir la colonne contenant les identifiants.")
+        return
+    }
+
+    $colName = [string]$cmbColumn.SelectedItem
+    $includeDisabled = $chkDisabled.Checked
+
+    try {
+        $csvData = Import-Csv -Path $filePath -Delimiter $global:delimiter -Encoding UTF8
+
+        $total = 0
+        $changed = 0
+
+        foreach ($entry in $csvData) {
+            $value = $entry.$colName
+            if ([string]::IsNullOrWhiteSpace($value)) { continue }
+
+            # Déterminer la requête AD
+            $user = $null
+            if ($rbUPN.Checked) {
+                $upn = $value.Trim()
+                # On accepte les adresses du type email; si une valeur sans @ est fournie, on tentera aussi sAM
+                if ($upn -like "*@*") {
+                    $flt = "(userPrincipalName=$(Escape-LdapFilter $upn))"
+                    $user = Get-ADUser -LDAPFilter $flt -Properties PasswordLastSet,Enabled -ErrorAction SilentlyContinue
+                } else {
+                    $flt = "(sAMAccountName=$(Escape-LdapFilter $upn))"
+                    $user = Get-ADUser -LDAPFilter $flt -Properties PasswordLastSet,Enabled -ErrorAction SilentlyContinue
+                }
+            } else {
+                $sam = $value.Trim()
+                $flt = "(sAMAccountName=$(Escape-LdapFilter $sam))"
+                $user = Get-ADUser -LDAPFilter $flt -Properties PasswordLastSet,Enabled -ErrorAction SilentlyContinue
+            }
+
+            if ($null -ne $user) {
+                if (-not $includeDisabled -and ($user.Enabled -eq $false)) {
+                    continue
+                }
+
+                $total++
+                $pwdDate = $user.PasswordLastSet
+
+                if ($pwdDate -and ($pwdDate -ge $referenceDate)) {
+                    $changed++
+                } else {
+                    $shownId = if ($rbUPN.Checked) { $value } else { "$($user.SamAccountName) ($value)" }
+                    $display = "{0} - {1}" -f $shownId, ($(if ($pwdDate) { $pwdDate.ToString('dd/MM/yyyy HH:mm') } else { "Jamais" }))
+                    [void]$listResults.Items.Add($display)
+
+                    $global:results += [PSCustomObject]@{
+                        Identifiant       = $value
+                        SamAccountName    = $user.SamAccountName
+                        UserPrincipalName = $user.UserPrincipalName
+                        Enabled           = $user.Enabled
+                        PasswordLastSet   = $(if ($pwdDate) { $pwdDate.ToString("dd/MM/yyyy HH:mm") } else { $null })
+                    }
+                }
+            } else {
+                [void]$listResults.Items.Add("$value - Utilisateur introuvable")
+                $global:results += [PSCustomObject]@{
+                    Identifiant       = $value
+                    SamAccountName    = $null
+                    UserPrincipalName = $null
+                    Enabled           = $null
+                    PasswordLastSet   = $null
+                }
+            }
+        }
+
+        $unchanged = $global:results | Where-Object { $_.PasswordLastSet -ne $null -or $_.UserPrincipalName -eq $null } | Measure-Object | Select-Object -ExpandProperty Count
+        $percent = if ($total -ne 0) { [math]::Round(($changed / $total) * 100, 2) } else { 0 }
+
+        $lblSummary.Text = "$changed compte(s) sur $total ont changé leur mot de passe depuis le $($referenceDate.ToString('dd/MM/yyyy')). Cela représente $percent%."
+
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show("Erreur lors de l'analyse : $_")
+    }
+})
+
+# Export
+$btnExport.Add_Click({
+    if ($global:results.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show("Aucun résultat à exporter.")
+        return
+    }
+
+    $desktop = [Environment]::GetFolderPath("Desktop")
+    $dateTag = (Get-Date).ToString("yyyyMMdd_HHmm")
+    $exportPath = Join-Path $desktop "mdp_non_changes_depuis_$dateTag.csv"
+    try {
+        $global:results | Export-Csv -Path $exportPath -NoTypeInformation -Encoding UTF8
+        [System.Windows.Forms.MessageBox]::Show("Export terminé : $exportPath")
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show("Erreur d'export : $_")
+    }
+})
+
+# Affichage
+[void]$form.ShowDialog()
